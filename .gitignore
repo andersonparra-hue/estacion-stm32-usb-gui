@@ -1,0 +1,35 @@
+# --- STM32CubeIDE / Eclipse: salidas de compilación ---
+Debug/
+Release/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.su
+*.cyclo
+*.launch
+.metadata/
+RemoteSystemsTempFiles/
+
+# --- Python ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# --- LaTeX ---
+*.aux
+*.log
+*.out
+*.bbl
+*.blg
+*.toc
+*.synctex.gz
+
+# --- Sistema ---
+.DS_Store
+Thumbs.db
+~$*
