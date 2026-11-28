@@ -1,0 +1,404 @@
+\documentclass[journal]{IEEEtran}
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage[spanish]{babel}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+\usepackage{url}
+
+\graphicspath{{figs/}}
+
+\lstset{
+language=C++,
+keywordstyle=\color{blue},
+commentstyle=\color{gray},
+stringstyle=\color{red},
+numbers=left,
+numberstyle=\tiny,
+stepnumber=1,
+numbersep=5pt,
+basicstyle=\scriptsize\ttfamily,
+breaklines=true,
+breakatwhitespace=true,
+columns=fullflexible,
+captionpos=b
+}
+
+\lstdefinestyle{mystyle}{
+    backgroundcolor=\color{gray!10},
+    basicstyle=\ttfamily\footnotesize,
+    keywordstyle=\color{blue},
+    commentstyle=\color{green!60!black},
+    stringstyle=\color{orange},
+    numbers=left,
+    numberstyle=\tiny,
+    stepnumber=1,
+    numbersep=6pt,
+    frame=single,
+    breaklines=true,
+    breakatwhitespace=true,
+    tabsize=2,
+    showstringspaces=false,
+    columns=fullflexible
+}
+
+\lstset{style=mystyle}
+
+% ---- Marcas para completar antes de entregar (salen en rojo en el PDF) ----
+\newcommand{\porhacer}[1]{\textcolor{red}{\textbf{[#1]}}}
+% Inserta una imagen de la carpeta figs/ (graphicspath). Si falta, LaTeX avisa con un error.
+\newcommand{\figopt}[3]{\includegraphics[width=#2]{#1}}
+
+\newcommand{\tc}[1]{\texttt{#1}}
+
+\title{Estación de adquisición y control con STM32 Black Pill, USB y GUI}
+\author{Anderson Parra Guerrero - anderson.parra@utp.edu.co\\ Programa de Ingeniería Electrónica, Universidad Tecnológica de Pereira.}
+
+\markboth{UTP, INGENIERIA ELECTRÓNICA, SISTEMAS EMBEBIDOS. 29 DE NOVIEMBRE 2026}{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Se presenta el diseño y la validación de una estación de adquisición y control basada en el microcontrolador STM32F411CEU6 (placa Black Pill), que se comanda desde un computador mediante un puerto serie virtual USB (CDC) con un protocolo ASCII y una interfaz gráfica en Python. El sistema controla un expansor de E/S PCF8574 por I$^2$C en dos direcciones, dos salidas digitales, dos canales PWM con frecuencia y ciclo de trabajo configurables, y un ADC de 12 bits con gráfica en tiempo real, captura de bloques temporizada por hardware con DMA y análisis espectral (FFT) en la PC. La FFT se validó con una señal conocida: un PWM de 1\,kHz se midió en 1000.00\,Hz con 2.065\,V de amplitud, frente a 2.08\,V teóricos.
+\end{abstract}
+
+\begin{IEEEkeywords}
+STM32F411, USB CDC, I$^2$C, PCF8574, ADC, DMA, PWM, FFT.
+\end{IEEEkeywords}
+
+\section{Introducción}
+El objetivo del trabajo es construir una estación que reciba comandos ASCII por USB, los ejecute sin bloquear el firmware y devuelva respuestas con un formato fijo, de modo que una interfaz gráfica en Python pueda controlar todas las funciones y mostrar su estado. El informe describe la arquitectura, el hardware, el firmware, el protocolo, la interfaz y las pruebas que respaldan cada función. El código y la interfaz están en el repositorio del proyecto: \porhacer{URL del repositorio Git}.
+
+\section{Descripción del sistema}
+La Fig.~\ref{fig:bloques} muestra la arquitectura. La PC ejecuta la interfaz gráfica y se comunica con el STM32 por USB CDC. En el microcontrolador, el módulo \tc{usb\_cmd} recibe líneas terminadas en \tc{\textbackslash n}, las interpreta y despacha a los módulos \tc{pcf8574}, \tc{adc\_acq}, \tc{pwm} y \tc{gpio\_out}. Cada módulo tiene su propio par de archivos \tc{.c/.h}, de modo que añadir una función solo exige registrar un comando en una tabla.
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.95\textwidth}{!}{%
+\begin{tikzpicture}[font=\footnotesize, >=Stealth,
+ box/.style={draw, rounded corners=2pt, align=center, fill=blue!8},
+ mod/.style={draw, rounded corners=2pt, align=center, fill=orange!15, minimum width=24mm, minimum height=8mm},
+ per/.style={draw, rounded corners=2pt, align=center, fill=green!10, minimum width=54mm, minimum height=10mm}]
+\node[box, minimum width=30mm, minimum height=40mm] (pc) at (0,0) {\textbf{PC}\\GUI en Python\\(PySide6, pyqtgraph,\\pyserial, numpy)\\FFT y CSV};
+\node[box, minimum width=26mm, minimum height=40mm] (usb) at (6.4,0) {\textbf{USB CDC}\\(PA11/PA12)\\\tc{usb\_cmd}\\parser ASCII\\anillos RX/TX};
+\node[mod] (m1) at (11.4,2.1) {\tc{pcf8574}};
+\node[mod] (m2) at (11.4,0.7) {\tc{adc\_acq}};
+\node[mod] (m3) at (11.4,-0.7) {\tc{pwm}};
+\node[mod] (m4) at (11.4,-2.1) {\tc{gpio\_out}};
+\node[per] (p1) at (17.3,2.1) {I$^2$C1 (PB6/PB7) $\rightarrow$ PCF8574\\0x20 / 0x22};
+\node[per] (p2) at (17.3,0.7) {ADC1 + TIM2 + DMA2\\PA1 (CH1), PA2 (CH2)};
+\node[per] (p3) at (17.3,-0.7) {TIM1\_CH1 (PA8), TIM3\_CH1 (PA6)};
+\node[per] (p4) at (17.3,-2.1) {OUT1: PC13 (LED), OUT2: PB0};
+\draw[<->, thick] (pc.east) -- node[above, font=\scriptsize]{ASCII} node[below, font=\scriptsize]{líneas con \tc{\textbackslash n}} (usb.west);
+\foreach \i in {1,2,3,4} {\draw[<->] (usb.east |- m\i) -- (m\i.west);\draw[<->] (m\i.east) -- (p\i.west);}
+\draw[dashed] (4.8,3.2) rectangle ($(p4.south east)+(0.3,-0.3)$);
+\node[anchor=south west] at (4.8,3.2) {STM32F411CEU6 (96\,MHz)};
+\end{tikzpicture}}
+\caption{Diagrama de bloques del sistema.}
+\label{fig:bloques}
+\end{figure*}
+
+\section{Hardware}
+\subsection{Conexiones}
+La Tabla~\ref{tab:pines} resume las conexiones. Todo el sistema trabaja a 3.3\,V, por lo que no se requiere adaptación de niveles: las salidas del STM32 y las líneas del PCF8574 comparten el mismo nivel lógico. Los pines PA1 y PA2 son los únicos que se usan como entradas analógicas y solo pueden recibir entre 0 y 3.3\,V.
+
+\begin{table}[t]
+\caption{Asignación de pines.}
+\label{tab:pines}
+\centering
+\footnotesize
+\begin{tabular}{lll}
+\toprule
+\textbf{Función} & \textbf{Pin} & \textbf{Periférico}\\
+\midrule
+USB D$-$/D$+$ & PA11 / PA12 & USB OTG FS (CDC)\\
+I$^2$C SCL / SDA & PB6 / PB7 & I2C1, 100\,kHz\\
+ADC canal 1 / 2 & PA1 / PA2 & ADC1 IN1 / IN2\\
+PWM 1 / PWM 2 & PA8 / PA6 & TIM1\_CH1 / TIM3\_CH1\\
+OUT1 (LED placa) & PC13 & GPIO, activo en bajo\\
+OUT2 & PB0 & GPIO, push-pull, activo en alto\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Bus I$^2$C y pull-ups}
+Las líneas SDA y SCL son de drenador abierto y requieren resistencias de pull-up a 3.3\,V~\cite{um10204}. El módulo Waveshare del PCF8574 ya trae resistencias de 1\,k$\Omega$ en ambas líneas, por lo que no se añadieron externas. Con 1\,k$\Omega$ y 3.3\,V cada línea drena como máximo 3.3\,mA al estar en bajo, valor compatible con la capacidad de sumidero del bus. La frecuencia se fijó en 100\,kHz, que es el máximo del PCF8574~\cite{pcf8574}.
+
+\subsection{PCF8574: dos direcciones}
+El PCF8574 tiene dirección de 7 bits \tc{0 1 0 0 A2 A1 A0}; con los tres pines de dirección en bajo es 0x20 y con A1 en alto es 0x22. El HAL de ST usa la dirección desplazada un bit (\tc{addr<<1}). El laboratorio dispuso de un solo chip, por lo que las dos direcciones se probaron cambiando el jumper de A1. El firmware y la interfaz manejan cualquier dirección entre 0x20 y 0x27, y un escaneo reporta únicamente las que responden. Esta es una limitación del montaje, no del software.
+
+Los pines P0 a P3 se conectaron a LED con el ánodo a 3.3\,V a través de una resistencia limitadora $R_L=330\,\Omega$ y el cátodo al pin, de modo que el LED enciende con el pin en 0. Con 3.3\,V y una caída típica de unos 2\,V en el LED, la corriente es de unos 4\,mA, muy por debajo de los 25\,mA que admite un pin del PCF8574 o del STM32. Los pines P4 a P7 son pulsadores a GND: el chip es cuasi-bidireccional y mantiene el pin en 1 con una corriente débil, así que al pulsar se lee 0. Por eso el firmware y la GUI escriben siempre 1 en P4--P7. Al energizar, el PCF8574 deja todos los pines en alto~\cite{pcf8574}.
+
+\subsection{ADC, PWM y salidas}
+Dos potenciómetros entre 3.3\,V y GND entregan su cursor a PA1 y PA2. Para validar la FFT se unió PA8 (PWM1) a PA2 con el cursor de ese potenciómetro desconectado. Las salidas digitales son el LED de la placa (PC13) y PB0; esta última y las dos salidas PWM (PA8 y PA6) alimentan cada una un LED con una resistencia de 330\,$\Omega$ a GND. Todas las resistencias de LED del montaje son de 330\,$\Omega$.
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.92\textwidth}{!}{%
+\begin{tikzpicture}[font=\footnotesize, >=Stealth, line cap=round,
+ res/.style={draw, minimum width=7mm, minimum height=2.6mm, inner sep=0pt, fill=white},
+ resv/.style={draw, minimum width=2.6mm, minimum height=7mm, inner sep=0pt, fill=white},
+ led/.style={draw, isosceles triangle, shape border rotate=-90, minimum size=3.2mm, inner sep=0pt, fill=yellow!40},
+ blk/.style={draw, rounded corners=2pt, align=center, fill=blue!6}]
+% ---- PC y USB
+\node[blk, minimum width=18mm, minimum height=10mm] (pcx) at (-2.6,3.4) {PC\\GUI};
+\draw[<->, thick] (pcx.east) -- node[above, font=\scriptsize]{USB} (0,3.4);
+% ---- Black Pill (pines en el borde derecho)
+\node[blk, minimum width=30mm, minimum height=89mm, anchor=south west] (bp) at (0,-4.9) {};
+\node[anchor=south, align=center] at (1.5,4.1) {\textbf{STM32 Black Pill}};
+\foreach \n/\y in {3V3/3.4, PB7 SDA/2.6, PB6 SCL/1.8, PA1/0.6, PA2/-0.2, PA8/-1.0, PA6/-1.8, PB0/-2.6, PC13/-3.4, GND/-4.3} {
+  \node[anchor=east, font=\scriptsize] at (3.0,\y) {\n};
+  \fill (3.0,\y) circle (0.04);
+}
+% ---- Riel +3V3 y GND
+\draw (3.0,3.4) -- (3.6,3.4) -- (3.6,6.6) -- (14.5,6.6);
+\node[anchor=south, font=\scriptsize] at (4.2,6.6) {+3V3};
+\draw (3.0,-4.3) -- (14.6,-4.3);
+\node[anchor=north, font=\scriptsize] at (4.2,-4.3) {GND};
+% ---- Bus I2C y pull-ups
+\draw (3.0,2.6) -- (8.6,2.6);
+\draw (3.0,1.8) -- (8.6,1.8);
+\node[resv] (ru1) at (5.2,5.2) {};
+\node[resv] (ru2) at (5.9,5.2) {};
+\draw (5.2,6.6) -- (ru1.north); \draw (ru1.south) -- (5.2,2.6);
+\draw (5.9,6.6) -- (ru2.north); \draw (ru2.south) -- (5.9,1.8);
+\fill (5.2,2.6) circle (0.05); \fill (5.9,1.8) circle (0.05);
+\node[font=\scriptsize, anchor=west] at (6.15,5.35) {$R_{PU}=1\,\mathrm{k}\Omega$};
+\node[font=\scriptsize, anchor=west] at (6.15,5.0) {(en el módulo)};
+% ---- Módulo PCF8574
+\node[blk, minimum width=27mm, minimum height=51mm, anchor=south west] (pcf) at (8.6,-0.1) {};
+\node[align=center] at (9.95,4.45) {\textbf{PCF8574}\\\textbf{(Waveshare)}};
+\node[anchor=west, font=\scriptsize] at (8.65,2.6) {SDA};
+\node[anchor=west, font=\scriptsize] at (8.65,1.8) {SCL};
+\node[anchor=west, font=\scriptsize, align=left] at (8.65,0.6) {A0 A1 A2\\(jumpers)};
+% ---- P0..P3: LED activos en bajo, con 330 ohm a 3V3
+\foreach \i/\y/\x in {0/4.6/12.2, 1/3.95/12.9, 2/3.3/13.6, 3/2.65/14.3} {
+  \draw (11.3,\y) -- (\x,\y) -- (\x,4.83);
+  \node[led] at (\x,5.0) {};
+  \draw (\x,5.13) -- (\x,5.35);
+  \node[res, rotate=90] at (\x,5.7) {};
+  \draw (\x,6.05) -- (\x,6.6);
+  \node[anchor=west, font=\scriptsize] at (11.35,\y+0.17) {P\i};
+}
+\node[font=\scriptsize, anchor=west] at (14.45,5.0) {LED};
+\node[font=\scriptsize, anchor=west] at (14.45,5.7) {330\,$\Omega$};
+% ---- P4..P7: pulsadores a GND
+\foreach \i/\y in {4/2.0, 5/1.4, 6/0.8, 7/0.2} {
+  \draw (11.3,\y) -- (12.6,\y);
+  \fill (12.6,\y) circle (0.05); \fill (13.5,\y) circle (0.05);
+  \draw (12.6,\y) -- (13.45,\y+0.28);
+  \draw (13.5,\y) -- (14.6,\y);
+  \node[anchor=west, font=\scriptsize] at (11.35,\y+0.17) {P\i};
+}
+\draw (14.6,2.0) -- (14.6,-4.3);
+\node[font=\scriptsize, anchor=west] at (14.7,1.1) {pulsadores};
+% ---- Potenciómetros (cursor a PA1 / PA2)
+\node[blk, minimum width=34mm, minimum height=6.5mm, font=\scriptsize, anchor=west] (pot1) at (4.6,0.6) {Potenciómetro 1};
+\node[blk, minimum width=34mm, minimum height=6.5mm, font=\scriptsize, anchor=west] (pot2) at (4.6,-0.2) {Potenciómetro 2};
+\draw (3.0,0.6) -- (pot1.west); \draw (3.0,-0.2) -- (pot2.west);
+\draw[dashed] (3.3,-1.0) -- (3.3,-0.2);
+\fill (3.3,-1.0) circle (0.04); \fill (3.3,-0.2) circle (0.04);
+% ---- PWM1, PWM2 y OUT2: 330 ohm + LED a GND (una fila por salida)
+\foreach \y/\nm in {-1.0/PWM1, -1.8/PWM2, -2.6/OUT2} {
+  \draw (3.0,\y) -- (4.05,\y);
+  \node[res] at (4.4,\y) {};
+  \draw (4.75,\y) -- (5.75,\y);
+  \node[led, shape border rotate=0] at (5.95,\y) {};
+  \draw (6.15,\y-0.15) -- (6.15,\y+0.15);
+  \draw (6.15,\y) -- (7.0,\y) -- (7.0,\y-0.25);
+  \draw (6.8,\y-0.25) -- (7.2,\y-0.25); \draw (6.88,\y-0.33) -- (7.12,\y-0.33); \draw (6.95,\y-0.41) -- (7.05,\y-0.41);
+  \node[font=\scriptsize, anchor=south] at (4.4,\y+0.1) {330\,$\Omega$};
+  \node[font=\scriptsize, anchor=west] at (7.35,\y) {\nm\ (LED)};
+}
+% ---- PC13: LED de la placa
+\draw (3.0,-3.4) -- (5.0,-3.4);
+\node[font=\scriptsize, anchor=west] at (5.05,-3.4) {PC13 $\rightarrow$ LED de la placa};
+% ---- Notas
+\node[font=\scriptsize, anchor=west, align=left] at (9.4,-1.6) {Potenciómetros: extremos a 3V3 y GND,\\cursor a PA1 / PA2 (entrada 0--3.3\,V).\\Prueba FFT: puente PA8$\rightarrow$PA2\\(cursor 2 desconectado).};
+\node[font=\scriptsize, anchor=west, align=left] at (9.4,-3.3) {Niveles lógicos: 3.3\,V en todo\\el circuito (STM32, PCF8574, LED).};
+\end{tikzpicture}}
+\caption{Diagrama de conexiones: bus I$^2$C con los pull-ups del módulo, LED activos en bajo y pulsadores en el PCF8574, entradas analógicas, salidas PWM y OUT2 con LED de 330\,$\Omega$. Todo el circuito trabaja a 3.3\,V.}
+\label{fig:esquema}
+\end{figure*}
+
+\section{Firmware}
+\subsection{Reloj y periféricos}
+El reloj se genera con el cristal de 25\,MHz (HSE) y el PLL (M=25, N=192, P=2, Q=4): SYSCLK = 96\,MHz y 48\,MHz exactos para USB. APB1 divide entre 2 (los temporizadores reciben 96\,MHz por el factor $\times2$) y APB2 entre 1.
+
+\subsection{USB y protocolo sin bloqueos}
+La recepción por CDC llena un anillo de 512\,bytes desde la interrupción USB; el bucle principal llama a \tc{usb\_cmd\_poll()}, que arma la línea, divide en tokens (sin distinguir mayúsculas, con CR o CRLF) y busca el comando en una tabla. La transmisión usa un anillo de 8192\,bytes y envía bloques de 512\,bytes solo cuando el endpoint está libre, de modo que ninguna rutina espera al USB. Si una respuesta no cabe completa en el anillo, no se envía a medias. Una línea demasiado larga produce \tc{ERR LINE\_TOO\_LONG} y el sistema se recupera con la siguiente línea.
+
+\subsection{Salidas digitales}
+\tc{OUT n ON | OFF | TOGGLE | STATE} controla PC13 y PB0. La lógica activa en bajo del LED de la placa queda oculta en \tc{gpio\_out}: para el usuario \tc{ON} enciende el LED. \tc{TOGGLE} invierte el estado una vez; el parpadeo continuo lo genera la interfaz con un temporizador.
+
+\subsection{PCF8574}
+\tc{pcf8574} escribe y lee un byte con transferencias de un solo byte del HAL y traduce los errores a códigos del protocolo: un NACK (dirección sin chip) es \tc{I2C\_NACK} y no corrompe el bus; un fallo de bus es \tc{I2C\_TIMEOUT}, \tc{I2C\_BUSY} o \tc{I2C\_ERR}. Para leer, el firmware escribe antes 1 en todos los pines, como exige el chip cuasi-bidireccional~\cite{pcf8574}. \tc{I2C SCAN} sondea las direcciones 0x20 a 0x27 y lista las que responden.
+
+\subsection{PWM}
+Cada canal usa un temporizador con la cuenta de 16 bits. Dada la frecuencia $f$ pedida, el total de ciclos es $N_T=f_{clk}/f$ con $f_{clk}=96$\,MHz, y se calcula
+\begin{align}
+PSC&=\left\lfloor\frac{N_T-1}{65535}\right\rfloor,\qquad ARR=\frac{N_T}{PSC+1}-1,\\
+CCR&=\mathrm{round}\big(d\,(ARR+1)\big)
+\end{align}
+donde $d$ es el ciclo de trabajo (0--1). El comando responde con la frecuencia \emph{real} obtenida, no con la pedida. El rango es de 1\,Hz a 100\,kHz y el ciclo de 0 a 100\,\% con decimales; el segundo canal (TIM3) funciona igual que el primero.
+
+\subsection{ADC}
+El ADC1 trabaja con reloj de 24\,MHz (PCLK2/4, máximo 36\,MHz~\cite{ds10314}) y tiempo de muestreo de 56 ciclos. La conversión dura $(56+12)/24\,\mathrm{MHz}=2.83\,\mu$s. La resistencia de fuente máxima admisible con esos 56 ciclos es de unos 28\,k$\Omega$ según la ecuación del datasheet~\cite{ds10314}, holgada para los potenciómetros. La tensión se calcula como $V=\mathrm{raw}\,V_{ref}/4095$ con $V_{ref}=3.3$\,V.
+
+\begin{itemize}
+\item \textbf{Lectura puntual} (\tc{ADC RD}): una conversión por software.
+\item \textbf{Stream} (\tc{ADC STREAM}): una línea \tc{STREAM ch t\_ms raw} cada $T$ ms (1 a 60000\,ms), con la marca de tiempo de HAL\_GetTick (resolución de 1\,ms).
+\item \textbf{Bloque} (\tc{ADC BLOCK}): TIM2 de 32 bits genera el disparo (TRGO) del ADC con $f_s=96\,\mathrm{MHz}/\mathrm{div}$ y DMA2 (Stream 0) copia $N$ muestras a memoria sin intervención de la CPU. $N$ es potencia de 2 entre 16 y 4096 y $f_s$ va de 1 a 100\,kHz. La frecuencia real, que puede diferir de la pedida por el entero del divisor, se informa en la respuesta con tres decimales y la usa la FFT.
+\end{itemize}
+Mientras se envía la línea \tc{DATA}, el módulo \tc{usb\_cmd} suspende la ejecución de nuevos comandos para que ninguna respuesta se intercale dentro de los datos; mientras hay un bloque en curso, \tc{ADC RD} responde \tc{ERR BUSY} y \tc{ADC STOP} lo cancela.
+
+\section{Protocolo}
+Los comandos son texto ASCII terminado en \tc{\textbackslash n}; no distinguen mayúsculas y aceptan CR+LF. Toda respuesta es \tc{OK ...} o \tc{ERR <motivo>}. La Tabla~\ref{tab:cmd} lista los comandos.
+
+\begin{table}[t]
+\caption{Comandos y respuestas.}
+\label{tab:cmd}
+\centering
+\scriptsize
+\begin{tabular}{p{3.6cm}p{4.3cm}}
+\toprule
+\textbf{Comando} & \textbf{Respuesta}\\
+\midrule
+\tc{PING} & \tc{OK PONG}\\
+\tc{OUT n ON | OFF | TOGGLE | STATE} & \tc{OK OUT n ON|OFF}\\
+\tc{I2C SCAN} & \tc{OK I2C SCAN k 0x20 ...}\\
+\tc{PCF WR 0x20 0xF0} & \tc{OK PCF WR 0x20 0xF0}\\
+\tc{PCF RD 0x20} & \tc{OK PCF RD 0x20 0xF0}\\
+\tc{PWM n FREQ f DUTY d} & \tc{OK PWM n FREQ f DUTY d} (reales)\\
+\tc{ADC RD ch} & \tc{OK ADC RD ch raw volt}\\
+\tc{ADC STREAM ch ms} & \tc{OK ADC STREAM ch ms}, luego \tc{STREAM ch t raw}\\
+\tc{ADC STOP} & \tc{OK ADC STOP}\\
+\tc{ADC BLOCK ch N fs} & \tc{OK ADC BLOCK ch N fs}, luego \tc{DATA N fs v1 v2 ...}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Los errores definidos son: \tc{UNKNOWN\_CMD}, \tc{BAD\_ARGS}, \tc{BAD\_SUBCMD}, \tc{BAD\_CHANNEL}, \tc{BAD\_ACTION}, \tc{BAD\_ADDR}, \tc{BAD\_VALUE}, \tc{BAD\_FREQ}, \tc{BAD\_DUTY}, \tc{BAD\_PARAM}, \tc{BAD\_PERIOD}, \tc{BAD\_N}, \tc{BAD\_FS}, \tc{LINE\_TOO\_LONG}, \tc{BUSY}, \tc{I2C\_NACK}, \tc{I2C\_TIMEOUT}, \tc{I2C\_BUSY} e \tc{I2C\_ERR}.
+
+\section{Interfaz gráfica}
+La interfaz usa PySide6 y pyqtgraph~\cite{pyside6,pyqtgraph}, con un hilo lector del puerto que entrega las líneas a la interfaz mediante señales de Qt, de manera que la ventana nunca se congela. Tiene una barra de conexión (lista de puertos COM con detección del STM32, conectar y desconectar, estado y PING con latencia), un registro de comandos y respuestas, y tres pestañas:
+\begin{itemize}
+\item \textbf{Salidas y PWM}: ON, OFF y TOGGLE de cada salida con indicador de estado y parpadeo opcional; frecuencia y ciclo de trabajo de cada PWM (spin y deslizador) mostrando los valores reales devueltos.
+\item \textbf{PCF8574 (I$^2$C)}: lista de direcciones con escaneo, casillas de LED, byte manual y lectura (única o automática) con el estado de cada pin de P0 a P7.
+\item \textbf{ADC y FFT}: lectura puntual, gráfica en tiempo real con escala fija de 0 a $V_{ref}$, captura de bloque, espectro, estadísticas y exportación a CSV.
+\end{itemize}
+Los errores del dispositivo y de conexión aparecen en la barra de estado y en el registro (Fig.~\ref{fig:gui_otras}).
+
+\begin{figure*}[t]
+\centering
+\figopt{fig_gui_salidas.png}{0.78\textwidth}{pestaña Salidas y PWM}\\[4pt]
+\figopt{fig_gui_pcf.png}{0.78\textwidth}{pestaña PCF8574 (I2C)}
+\caption{Interfaz gráfica: pestañas de salidas y PWM (arriba) y del PCF8574 en 0x22 (abajo).}
+\label{fig:gui_otras}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{fig_gui_fft.png}
+\caption{Pestaña ADC y FFT con PWM1 de 1\,kHz al 50\,\% en PA8 conectado a PA2: arriba la señal en el tiempo, abajo el espectro en Hz con la frecuencia dominante marcada.}
+\label{fig:gui_fft}
+\end{figure*}
+
+\section{Análisis espectral}
+La FFT se calcula en la PC solo sobre los bloques de \tc{ADC BLOCK}, porque su $f_s$ es exacta; el stream tiene marcas de tiempo de 1\,ms y no sirve para FFT. Con $N$ muestras a $f_s$ el procedimiento es: convertir a voltios, restar el valor medio (DC), aplicar una ventana (Hann, Hamming o rectangular~\cite{harris1978}) y calcular la FFT real. La resolución y el límite son
+\begin{equation}
+\Delta f=\frac{f_s}{N},\qquad f_{max}=\frac{f_s}{2}.
+\end{equation}
+La amplitud pico de la componente $k$ se corrige por la ganancia de la ventana: $A_k=2|X_k|/\sum_n w[n]$. La frecuencia dominante es el bin de mayor amplitud, y se ofrece una interpolación parabólica sobre el logaritmo de la amplitud de los tres bins centrales,
+\begin{equation}
+\delta=\frac{1}{2}\,\frac{\alpha-\gamma}{\alpha-2\beta+\gamma},\qquad f=(k+\delta)\,\Delta f,
+\end{equation}
+con $\alpha,\beta,\gamma=\ln A_{k-1},\ln A_k,\ln A_{k+1}$. La interfaz muestra $f_s$ real, $N$, $\Delta f$, $f_s/2$, la ventana, el DC eliminado y la frecuencia y la amplitud dominantes. Para cumplir Nyquist, $f_s$ debe ser al menos el doble de la frecuencia máxima de interés.
+
+\section{Pruebas y resultados}
+Cada etapa se verificó con un script automático de Python que envía los comandos al STM32 y comprueba las respuestas (\tc{test\_step1.py} a \tc{test\_step4.py}), además de la interfaz gráfica. No se contó con osciloscopio ni analizador lógico: las salidas se verificaron con LED y el PWM se midió de forma indirecta con el propio ADC.
+
+\subsection{USB y protocolo}
+Se probaron PING en mayúsculas y minúsculas, con CRLF, comandos inválidos, demasiados argumentos y una línea demasiado larga; en cada caso el sistema respondió el \tc{ERR} esperado y atendió el siguiente comando. Cien PING consecutivos dieron una latencia media de ida y vuelta de 0.26\,ms.
+
+\subsection{Salidas digitales y PCF8574}
+Las Figs.~\ref{fig:pcf20} y~\ref{fig:pcf22} muestran la prueba con el chip configurado en 0x20 y en 0x22. En cada una el escaneo encuentra la dirección, se enciende un LED a la vez (P0 a P3, bytes 0xFE, 0xFD, 0xFB y 0xF7), se leen los pulsadores (0x7F, 0xBF, 0xDF y 0xEF al pulsar P7, P6, P5 y P4) y se validan los errores: dirección fuera de rango (\tc{BAD\_ADDR}), valor mayor de 255 (\tc{BAD\_VALUE}) y argumentos faltantes (\tc{BAD\_ARGS}). Una dirección sin chip responde \tc{ERR I2C\_NACK}. La prueba de salidas, al inicio de cada ejecución, confirma ON, OFF y TOGGLE y los errores \tc{BAD\_CHANNEL}, \tc{BAD\_ACTION} y \tc{BAD\_ARGS}. Ambas salidas se comprobaron físicamente: OUT1 con el LED de la placa y OUT2 (PB0) con su carga conectada; desde la interfaz, el parpadeo se activa con el temporizador de la GUI (Fig.~\ref{fig:gui_otras}). La Fig.~\ref{fig:gui_otras} también muestra el PCF8574 en 0x22 con los cuatro LED encendidos y el pulsador P4 presionado (byte leído 0xE0).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{fig_test_pcf20.png}
+\caption{Prueba automática con el PCF8574 en 0x20: escaneo, escritura, LED, pulsadores y errores.}
+\label{fig:pcf20}
+\end{figure}
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{fig_test_pcf22.png}
+\caption{La misma prueba con el chip en 0x22 (jumper de A1 en alto).}
+\label{fig:pcf22}
+\end{figure}
+
+\subsection{PWM}
+El script verificó que los comandos válidos devuelven los valores reales y que los inválidos devuelven el error correspondiente (frecuencia 0 o mayor de 100\,kHz, ciclo mayor de 100\,\%, canal inexistente, parámetro desconocido). Visualmente, el LED de PWM1 parpadea a 2\,Hz con 50\,\%, tiene brillo proporcional al ciclo a 1\,kHz y ambos canales funcionan a la vez con frecuencias distintas (Fig.~\ref{fig:pwm}). Además, el DC medido por el ADC en la prueba de FFT, 1.624\,V sobre una señal de 3.27\,V pico, corresponde a un ciclo del 49.7\,\%, consistente con el 50\,\% pedido.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{fig_test_pwm.png}
+\caption{Prueba del PWM: comandos válidos, errores y verificación visual de los dos canales.}
+\label{fig:pwm}
+\end{figure}
+
+\subsection{ADC y stream}
+La Fig.~\ref{fig:adc} muestra la prueba del ADC: las lecturas puntuales coinciden en cuentas y voltios, el stream a 10\,ms entregó 150 líneas bien formadas en 1.5\,s, con periodo mediano de 10.0\,ms y ninguna muestra perdida (sin huecos de más de 12\,ms), y los parámetros inválidos devuelven \tc{BAD\_CHANNEL}, \tc{BAD\_PERIOD}, \tc{BAD\_N} y \tc{BAD\_FS}. Con una entrada de voltaje fijo (potenciómetro quieto) la gráfica muestra un ruido de unos 15\,mV pico a pico (3.130 a 3.145\,V, media 3.137\,V, unos 19 pasos del ADC de 0.8\,mV) y el espectro queda plano con componentes de 2\,mV, es decir, sin picos reales.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{fig_test_adc.png}
+\caption{Prueba automática del ADC: stream, formato del bloque y FFT con señal conocida.}
+\label{fig:adc}
+\end{figure}
+
+\subsection{Validación de la FFT}
+Se generó una señal conocida con PWM1 en PA8 llevado a PA2, a 0 y 3.27\,V con ciclo del 50\,\%. Una onda cuadrada de amplitud $V_H=3.27$\,V tiene una componente DC de $V_H/2$ y una fundamental de amplitud $(4/\pi)(V_H/2)\approx2.08$\,V, con armónicas impares que decaen como $1/n$. La Tabla~\ref{tab:fft} reúne los resultados y la Fig.~\ref{fig:gui_fft} muestra la captura de la interfaz.
+
+\begin{table}[t]
+\caption{Validación de la FFT con señal conocida (ventana Hann).}
+\label{tab:fft}
+\centering
+\footnotesize
+\begin{tabular}{rrrrrr}
+\toprule
+$f$ gen. [Hz] & $f_s$ [Hz] & $N$ & $\Delta f$ [Hz] & $f$ med. [Hz] & $A$ [V]\\
+\midrule
+1000 & 25600 & 1024 & 25.00 & 1000.00 & 2.064\\
+1000 & 25600 & 4096 & 6.25 & 1000.00 & 2.065\\
+3000 & 48000 & 2048 & 23.44 & 3000.0 & --\\
+500 & 48000 & 2048 & 23.44 & 492.2 & --\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A 1\,kHz la frecuencia coincide exactamente (el tono cae justo en un bin: $1000/6.25=160$) y la amplitud difiere en menos del 1\,\% del valor teórico de 2.08\,V. En el espectro aparecen las armónicas en 3, 5, 7\,kHz y así sucesivamente, con amplitudes aproximadas $2.08/n$\,V, como corresponde a una onda cuadrada (la de 3\,kHz mide unos 0.7\,V). A 500\,Hz con $\Delta f=23.44$\,Hz el bin más cercano es 492.2\,Hz, a 7.8\,Hz de lo esperado, menos de un bin; la interpolación parabólica de la interfaz reduce ese error.
+
+\section{Limitaciones y trabajo futuro}
+\begin{itemize}
+\item Solo hubo un PCF8574 físico; las dos direcciones se probaron con el jumper de A1. Con dos chips el firmware no cambia.
+\item El stream tiene resolución de 1\,ms por temporizador de software, por lo que la FFT se hace solo con bloques.
+\item $V_{ref}$ se asume 3.3\,V y es editable en la interfaz; la lectura de VREFINT permitiría corregirlo automáticamente. El máximo observado de 3.268\,V indica que la alimentación real es algo menor.
+\item La FFT corre en la PC; calcularla en el STM32 con CMSIS-DSP, muestrear varios canales con DMA o añadir un servo con PWM de 50\,Hz serían ampliaciones naturales.
+\end{itemize}
+Como funciones adicionales a lo exigido, se implementaron la exportación a CSV con mínimo, máximo y media, el segundo canal PWM y la captura de bloques con temporizador por hardware y DMA.
+
+\section{Conclusiones}
+Se construyó una estación completa sobre el STM32F411 con un protocolo ASCII robusto que no bloquea el firmware, controlada desde una interfaz en Python. Cada función se verificó con pruebas automáticas y con mediciones: el PCF8574 respondió en 0x20 y 0x22, el PWM entregó los valores pedidos y la FFT midió un tono de 1\,kHz con error de frecuencia nulo y de amplitud menor del 1\,\%. La arquitectura modular facilita ampliar el sistema. Las principales limitaciones son el uso de un solo PCF8574 físico y la resolución de 1\,ms del stream.
+
+\bibliographystyle{ieeetr}
+\bibliography{bibliografias}
+
+\end{document}
